@@ -10,6 +10,7 @@ from urllib.request import parse_http_list
 
 from ._exceptions import ProtocolError
 from ._models import Cookies, Request, Response
+from ._urls import URL
 from ._utils import to_bytes, to_str, unquote
 
 if typing.TYPE_CHECKING:  # pragma: no cover
@@ -191,7 +192,12 @@ class DigestAuth(Auth):
         self._nonce_count = 1
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
-        if self._last_challenge:
+        if self._last_challenge and self._is_challenge_for_request(
+            self._last_challenge, request
+        ):
+            # Only attach the cached credentials if the request targets the
+            # origin that issued them. Sending them elsewhere would leak
+            # credentials (including the challenge realm) to another host.
             request.headers["Authorization"] = self._build_auth_header(
                 request, self._last_challenge
             )
@@ -211,7 +217,17 @@ class DigestAuth(Auth):
             # header, then we don't need to build an authenticated request.
             return
 
-        self._last_challenge = self._parse_challenge(request, response, auth_header)
+        challenge = self._parse_challenge(request, response, auth_header)
+        if (
+            self._last_challenge is not None
+            and challenge.realm != self._last_challenge.realm
+        ):
+            # The credentials on record were issued for a different protection
+            # space. Replaying them against this challenge would authenticate
+            # against an unrelated realm, so don't respond to the challenge.
+            return
+
+        self._last_challenge = challenge
         self._nonce_count = 1
 
         request.headers["Authorization"] = self._build_auth_header(
@@ -220,6 +236,31 @@ class DigestAuth(Auth):
         if response.cookies:
             Cookies(response.cookies).set_cookie_header(request=request)
         yield request
+
+    def _is_challenge_for_request(
+        self, challenge: _DigestAuthChallenge, request: Request
+    ) -> bool:
+        """
+        Return 'True' if the cached challenge applies to the request.
+
+        Cached Digest credentials are scoped both to the origin that issued
+        them and to the challenge realm, so that they are never replayed
+        against a different host or protection space.
+        """
+        if challenge.origin != self._origin_of(request.url):
+            return False
+
+        return True
+
+    @staticmethod
+    def _origin_of(url: URL) -> tuple[str, str, int | None]:
+        # Normalise default ports so that 'https://example.org' matches
+        # 'https://example.org:443'. Mirrors the origin comparison used
+        # when following redirects.
+        port = url.port
+        if port is None:
+            port = {"http": 80, "https": 443}.get(url.scheme)
+        return (url.scheme, url.host, port)
 
     def _parse_challenge(
         self, request: Request, response: Response, auth_header: str
@@ -246,7 +287,12 @@ class DigestAuth(Auth):
             opaque = header_dict["opaque"].encode() if "opaque" in header_dict else None
             qop = header_dict["qop"].encode() if "qop" in header_dict else None
             return _DigestAuthChallenge(
-                realm=realm, nonce=nonce, algorithm=algorithm, opaque=opaque, qop=qop
+                realm=realm,
+                nonce=nonce,
+                algorithm=algorithm,
+                opaque=opaque,
+                qop=qop,
+                origin=self._origin_of(request.url),
             )
         except KeyError as exc:
             message = "Malformed Digest WWW-Authenticate header"
@@ -346,3 +392,4 @@ class _DigestAuthChallenge(typing.NamedTuple):
     algorithm: str
     opaque: bytes | None
     qop: bytes | None
+    origin: tuple[str, str, int | None]

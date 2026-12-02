@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Fixed
+
+* Rebuild the `Cookie` header from the cookie store when following a redirect, and omit cookies whose domain does not match the redirect target's origin, instead of replaying them across origins.
+* Scope cached `DigestAuth` credentials to the origin and realm that issued them, so that an `Authorization` header is not sent to a different origin and a challenge for a different realm is not answered with the existing credentials.
+
 ## 0.29.0 (26 November, 2026)
 
 * Minimum supported Python version is now 3.10

@@ -50,6 +50,7 @@ from ._utils import URLPattern, get_environment_proxies
 
 if typing.TYPE_CHECKING:
     import ssl  # pragma: no cover
+    from http.cookiejar import Cookie  # pragma: no cover
 
 __all__ = ["USE_CLIENT_DEFAULT", "AsyncClient", "Client"]
 
@@ -89,6 +90,21 @@ def _same_origin(url: URL, other: URL) -> bool:
         and url.host == other.host
         and _port_or_default(url) == _port_or_default(other)
     )
+
+
+def _cookie_matches_origin(cookie: Cookie, host: str) -> bool:
+    """
+    Return 'True' if the given cookie may be sent to the given host.
+
+    Host-only cookies (stored without a 'Domain' attribute) only match the
+    exact host they were set for. Domain cookies match the domain itself
+    and any subdomain, per RFC 6265 section 5.1.3.
+    """
+    cookie_domain = cookie.domain.lstrip(".").lower()
+    host = host.lower()
+    if not cookie.domain_specified:
+        return host == cookie_domain
+    return host == cookie_domain or host.endswith(f".{cookie_domain}")
 
 
 class UseClientDefault:
@@ -481,7 +497,7 @@ class BaseClient:
         url = self._redirect_url(request, response)
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
-        cookies = Cookies(self.cookies)
+        cookies = self._redirect_cookies(request, url)
         return Request(
             method=method,
             url=url,
@@ -491,10 +507,39 @@ class BaseClient:
             extensions=request.extensions,
         )
 
+    def _redirect_cookies(self, request: Request, url: URL) -> Cookies:
+        """
+        Return the cookies that should be sent with the redirect request.
+
+        The cookie store is rebuilt against the redirect target so that
+        cookies are never sent to a different origin than the one they were
+        set for. In particular, host-only cookies (including any set without
+        an explicit domain via the client's 'cookies' argument) must not
+        follow a cross-origin redirect.
+        """
+        cookies = Cookies(self.cookies)
+        if _same_origin(url, request.url):
+            return cookies
+
+        origin_cookies = Cookies()
+        for cookie in cookies.jar:
+            if _cookie_matches_origin(cookie, url.host):
+                origin_cookies.jar.set_cookie(cookie)
+        return origin_cookies
+
     def _redirect_method(self, request: Request, response: Response) -> str:
         """
         When being redirected we may want to change the method of the request
         based on certain specs or browser behavior.
+
+        * 303 See Other: any method other than HEAD becomes GET (RFC 7231).
+        * 302 Found: browsers rewrite any method other than HEAD to GET.
+        * 301 Moved Permanently: only POST is rewritten to GET, matching
+          browser behavior.
+        * 307/308: the method is always preserved.
+
+        A rewrite to GET also drops the request body in
+        '_redirect_stream'. All other redirects keep both method and body.
         """
         method = request.method
 
@@ -559,13 +604,15 @@ class BaseClient:
             headers["Host"] = url.netloc.decode("ascii")
 
         if method != request.method and method == "GET":
-            # If we've switch to a 'GET' request, then strip any headers which
+            # If we've switched to a 'GET' request, then strip any headers which
             # are only relevant to the request body.
             headers.pop("Content-Length", None)
             headers.pop("Transfer-Encoding", None)
 
-        # We should use the client cookie store to determine any cookie header,
-        # rather than whatever was on the original outgoing request.
+        # Never carry the 'Cookie' header straight over from the original
+        # request. It is rebuilt from the cookie store in
+        # '_redirect_cookies', which filters out cookies that do not apply
+        # to the redirect target's origin.
         headers.pop("Cookie", None)
 
         return headers
@@ -575,6 +622,10 @@ class BaseClient:
     ) -> SyncByteStream | AsyncByteStream | None:
         """
         Return the body that should be used for the redirect request.
+
+        The request body is dropped together with the method change to GET
+        for 301/302/303 responses (see '_redirect_method'). 307 and 308
+        responses preserve both the method and the body.
         """
         if method != request.method and method == "GET":
             return None

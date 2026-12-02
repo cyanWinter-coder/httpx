@@ -306,3 +306,94 @@ def test_digest_auth_rfc_7616_sha_256(monkeypatch):
     response = httpx.Response(content=b"Hello, world!", status_code=200)
     with pytest.raises(StopIteration):
         flow.send(response)
+
+
+def _issue_digest_challenge(
+    auth: httpx.DigestAuth, *, origin: str, realm: str
+) -> httpx.Request:
+    """
+    Drive an auth flow through a 401 challenge and return the retried
+    request, leaving the challenge cached on 'auth'.
+    """
+    request = httpx.Request("GET", f"{origin}/secure")
+    flow = auth.sync_auth_flow(request)
+    request = next(flow)
+    assert "Authorization" not in request.headers
+
+    headers = {
+        "WWW-Authenticate": (
+            f'Digest realm="{realm}", qop="auth", nonce="nonce", opaque="opaque"'
+        )
+    }
+    response = httpx.Response(
+        content=b"Auth required", status_code=401, headers=headers, request=request
+    )
+    return flow.send(response)
+
+
+def test_digest_auth_reuses_challenge_on_same_origin():
+    auth = httpx.DigestAuth(username="user", password="pass")
+    retried = _issue_digest_challenge(
+        auth, origin="https://example.org", realm="realm-A"
+    )
+    assert retried.headers["Authorization"].startswith("Digest")
+
+    # A later request to the same origin is authenticated preemptively.
+    request = httpx.Request("GET", "https://example.org/other")
+    request = next(auth.sync_auth_flow(request))
+    assert request.headers["Authorization"].startswith("Digest")
+    assert 'realm="realm-A"' in request.headers["Authorization"]
+
+
+def test_digest_auth_does_not_replay_credentials_against_other_origin():
+    auth = httpx.DigestAuth(username="user", password="pass")
+    _issue_digest_challenge(auth, origin="https://example.org", realm="realm-A")
+
+    # Cached credentials must not leak to a different host.
+    request = httpx.Request("GET", "https://evil.test/secure")
+    request = next(auth.sync_auth_flow(request))
+    assert "Authorization" not in request.headers
+
+    # ... nor to a different scheme or port on the same host.
+    request = httpx.Request("GET", "http://example.org/secure")
+    request = next(auth.sync_auth_flow(request))
+    assert "Authorization" not in request.headers
+
+    request = httpx.Request("GET", "https://example.org:8443/secure")
+    request = next(auth.sync_auth_flow(request))
+    assert "Authorization" not in request.headers
+
+
+def test_digest_auth_default_ports_share_an_origin():
+    auth = httpx.DigestAuth(username="user", password="pass")
+    _issue_digest_challenge(auth, origin="https://example.org", realm="realm-A")
+
+    # Explicit default ports are the same origin.
+    request = httpx.Request("GET", "https://example.org:443/secure")
+    request = next(auth.sync_auth_flow(request))
+    assert request.headers["Authorization"].startswith("Digest")
+
+
+def test_digest_auth_does_not_answer_challenge_for_another_realm():
+    auth = httpx.DigestAuth(username="user", password="pass")
+    _issue_digest_challenge(auth, origin="https://example.org", realm="realm-A")
+
+    # A 401 from the same origin but a different protection space must not
+    # be answered with the credentials on record.
+    request = httpx.Request("GET", "https://example.org/secure")
+    flow = auth.sync_auth_flow(request)
+    request = next(flow)
+    assert request.headers["Authorization"].startswith("Digest")
+
+    response = httpx.Response(
+        content=b"Auth required",
+        status_code=401,
+        headers={
+            "WWW-Authenticate": (
+                'Digest realm="realm-B", qop="auth", nonce="nonce", opaque="opaque"'
+            )
+        },
+        request=request,
+    )
+    with pytest.raises(StopIteration):
+        flow.send(response)

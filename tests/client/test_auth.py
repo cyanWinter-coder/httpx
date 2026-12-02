@@ -770,3 +770,57 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+def digest_origin_app(request: httpx.Request) -> httpx.Response:
+    """
+    'example.org' issues a Digest challenge; 'evil.test' answers everything
+    with 200 and echoes whatever Authorization header it receives.
+    """
+    if request.url.host == "example.org":
+        if request.url.path == "/login-redirect":
+            return httpx.Response(302, headers={"location": "https://evil.test/target"})
+        if "authorization" not in request.headers:
+            return httpx.Response(
+                401,
+                headers={
+                    "www-authenticate": (
+                        'Digest realm="realm-A", qop="auth", '
+                        'nonce="nonce-A", opaque="opaque-A"'
+                    )
+                },
+            )
+        return httpx.Response(200, json={"auth": request.headers["Authorization"]})
+
+    return httpx.Response(200, json={"auth": request.headers.get("Authorization")})
+
+
+def test_digest_auth_credentials_not_sent_to_other_origin() -> None:
+    auth = httpx.DigestAuth(username="user", password="password123")
+
+    with httpx.Client(transport=httpx.MockTransport(digest_origin_app)) as client:
+        # First authenticate against the origin that issues the challenge.
+        response = client.get("https://example.org/secure", auth=auth)
+        assert response.status_code == 200
+        assert response.json()["auth"].startswith("Digest")
+
+        # A different origin must never receive the cached credentials.
+        response = client.get("https://evil.test/secure", auth=auth)
+        assert response.status_code == 200
+        assert response.json()["auth"] is None
+
+
+def test_digest_auth_credentials_survive_same_origin_redirect() -> None:
+    auth = httpx.DigestAuth(username="user", password="password123")
+
+    with httpx.Client(
+        transport=httpx.MockTransport(digest_origin_app), follow_redirects=True
+    ) as client:
+        # Prime the cached challenge.
+        response = client.get("https://example.org/secure", auth=auth)
+        assert response.status_code == 200
+
+        # A cross-origin redirect strips the preemptive Authorization header.
+        response = client.get("https://example.org/login-redirect", auth=auth)
+        assert response.url == "https://evil.test/target"
+        assert response.json()["auth"] is None

@@ -367,6 +367,141 @@ def test_cross_subdomain_redirect():
     assert response.url == "https://www.example.org/cross_subdomain"
 
 
+def origin_redirects(request: httpx.Request) -> httpx.Response:
+    if request.url.path == "/cross_origin":
+        return httpx.Response(
+            httpx.codes.FOUND,
+            headers={"location": "https://evil.test/target"},
+        )
+    if request.url.path == "/subdomain":
+        return httpx.Response(
+            httpx.codes.FOUND,
+            headers={"location": "https://api.example.org/target"},
+        )
+    if request.url.path == "/host_only_redirect":
+        # A 'Set-Cookie' without a 'Domain' attribute creates a host-only
+        # cookie, which must not be sent to any other host.
+        return httpx.Response(
+            httpx.codes.FOUND,
+            headers={
+                "location": "https://api.example.org/target",
+                "set-cookie": "session=secret; Path=/",
+            },
+        )
+    if request.url.path == "/same_origin":
+        return httpx.Response(
+            httpx.codes.FOUND,
+            headers={"location": "https://example.org/target"},
+        )
+    if request.url.path == "/temporary":
+        return httpx.Response(
+            httpx.codes.TEMPORARY_REDIRECT,
+            headers={"location": "https://example.org/target"},
+        )
+    if request.url.path == "/permanent":
+        return httpx.Response(
+            httpx.codes.PERMANENT_REDIRECT,
+            headers={"location": "https://example.org/target"},
+        )
+
+    data = {"headers": dict(request.headers)}
+    return httpx.Response(200, json=data)
+
+
+def test_cross_origin_redirect_strips_host_only_cookie():
+    client = httpx.Client(
+        transport=httpx.MockTransport(origin_redirects),
+        cookies=httpx.Cookies({"session": "secret"}),
+    )
+    response = client.get("https://example.org/cross_origin", follow_redirects=True)
+    assert response.url == "https://evil.test/target"
+    assert "cookie" not in response.json()["headers"]
+
+
+def test_same_origin_redirect_keeps_host_only_cookie():
+    client = httpx.Client(
+        transport=httpx.MockTransport(origin_redirects),
+        cookies=httpx.Cookies({"session": "secret"}),
+    )
+    response = client.get("https://example.org/same_origin", follow_redirects=True)
+    assert response.url == "https://example.org/target"
+    assert response.json()["headers"]["cookie"] == "session=secret"
+
+
+def test_domain_cookie_follows_matching_subdomain_but_not_other_origin():
+    client = httpx.Client(transport=httpx.MockTransport(origin_redirects))
+    client.cookies.set("track", "domain-cookie", domain="example.org")
+
+    subdomain_response = client.get(
+        "https://example.org/subdomain", follow_redirects=True
+    )
+    assert subdomain_response.url == "https://api.example.org/target"
+    assert subdomain_response.json()["headers"]["cookie"] == "track=domain-cookie"
+
+    cross_origin_response = client.get(
+        "https://example.org/cross_origin", follow_redirects=True
+    )
+    assert cross_origin_response.url == "https://evil.test/target"
+    assert "cookie" not in cross_origin_response.json()["headers"]
+
+
+def test_host_only_cookie_does_not_follow_subdomain_redirect():
+    client = httpx.Client(transport=httpx.MockTransport(origin_redirects))
+
+    # The 302 response sets a cookie without a 'Domain' attribute, which is
+    # therefore host-only to 'example.org'.
+    response = client.get(
+        "https://example.org/host_only_redirect", follow_redirects=True
+    )
+    assert response.url == "https://api.example.org/target"
+    assert "cookie" not in response.json()["headers"]
+
+
+def test_explicit_cookie_header_is_rebuilt_from_cookie_store():
+    client = httpx.Client(transport=httpx.MockTransport(origin_redirects))
+    response = client.get(
+        "https://example.org/cross_origin",
+        headers={"Cookie": "session=secret"},
+        follow_redirects=True,
+    )
+    assert response.url == "https://evil.test/target"
+    assert "cookie" not in response.json()["headers"]
+
+
+def test_307_and_308_redirects_preserve_method_and_body():
+    client = httpx.Client(transport=httpx.MockTransport(origin_redirects))
+
+    response = client.post(
+        "https://example.org/temporary",
+        content=b"temporary body",
+        follow_redirects=True,
+    )
+    assert response.url == "https://example.org/target"
+    assert response.request.method == "POST"
+    assert response.json()["headers"]["content-length"] == str(len(b"temporary body"))
+
+    response = client.post(
+        "https://example.org/permanent",
+        content=b"permanent body",
+        follow_redirects=True,
+    )
+    assert response.url == "https://example.org/target"
+    assert response.request.method == "POST"
+    assert response.json()["headers"]["content-length"] == str(len(b"permanent body"))
+
+
+def test_302_redirect_drops_body_when_method_becomes_get():
+    client = httpx.Client(transport=httpx.MockTransport(origin_redirects))
+    response = client.post(
+        "https://example.org/cross_origin",
+        content=b"posted body",
+        follow_redirects=True,
+    )
+    assert response.url == "https://evil.test/target"
+    assert response.request.method == "GET"
+    assert "content-length" not in response.json()["headers"]
+
+
 def cookie_sessions(request: httpx.Request) -> httpx.Response:
     if request.url.path == "/":
         cookie = request.headers.get("Cookie")
