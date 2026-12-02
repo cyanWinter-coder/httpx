@@ -7,7 +7,8 @@ import json as jsonlib
 import re
 import typing
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping
+from contextlib import aclosing, closing
 from http.cookiejar import Cookie, CookieJar
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
@@ -881,7 +882,9 @@ class Response:
             self._content = b"".join(self.iter_bytes())
         return self._content
 
-    def iter_bytes(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
+    def iter_bytes(
+        self, chunk_size: int | None = None
+    ) -> typing.Generator[bytes, None, None]:
         """
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
@@ -894,17 +897,23 @@ class Response:
             decoder = self._get_content_decoder()
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
-                for raw_bytes in self.iter_raw():
-                    decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
-                        yield chunk
+                # Ensure the raw iterator (and thus the response stream) is
+                # closed if this generator is closed early, e.g. by a `break`
+                # or by garbage collection.
+                with closing(self.iter_raw()) as raw_stream:
+                    for raw_bytes in raw_stream:
+                        decoded = decoder.decode(raw_bytes)
+                        for chunk in chunker.decode(decoded):
+                            yield chunk
                 decoded = decoder.flush()
                 for chunk in chunker.decode(decoded):
                     yield chunk  # pragma: no cover
                 for chunk in chunker.flush():
                     yield chunk
 
-    def iter_text(self, chunk_size: int | None = None) -> typing.Iterator[str]:
+    def iter_text(
+        self, chunk_size: int | None = None
+    ) -> typing.Generator[str, None, None]:
         """
         A str-iterator over the decoded response content
         that handles both gzip, deflate, etc but also detects the content's
@@ -913,26 +922,30 @@ class Response:
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
-            for byte_content in self.iter_bytes():
-                text_content = decoder.decode(byte_content)
-                for chunk in chunker.decode(text_content):
-                    yield chunk
+            with closing(self.iter_bytes()) as byte_stream:
+                for byte_content in byte_stream:
+                    text_content = decoder.decode(byte_content)
+                    for chunk in chunker.decode(text_content):
+                        yield chunk
             text_content = decoder.flush()
             for chunk in chunker.decode(text_content):
                 yield chunk  # pragma: no cover
             for chunk in chunker.flush():
                 yield chunk
 
-    def iter_lines(self) -> typing.Iterator[str]:
+    def iter_lines(self) -> typing.Generator[str, None, None]:
         decoder = LineDecoder()
         with request_context(request=self._request):
-            for text in self.iter_text():
-                for line in decoder.decode(text):
-                    yield line
+            with closing(self.iter_text()) as text_stream:
+                for text in text_stream:
+                    for line in decoder.decode(text):
+                        yield line
             for line in decoder.flush():
                 yield line
 
-    def iter_raw(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
+    def iter_raw(
+        self, chunk_size: int | None = None
+    ) -> typing.Generator[bytes, None, None]:
         """
         A byte-iterator over the raw response content.
         """
@@ -947,16 +960,28 @@ class Response:
         self._num_bytes_downloaded = 0
         chunker = ByteChunker(chunk_size=chunk_size)
 
-        with request_context(request=self._request):
-            for raw_stream_bytes in self.stream:
-                self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
-                    yield chunk
+        # Bind the iterator explicitly so that closing the generator also
+        # finalizes the underlying stream iterator. The response itself is
+        # the single owner of the stream, and `close()` is idempotent.
+        stream = iter(self.stream)
+        try:
+            with request_context(request=self._request):
+                for raw_stream_bytes in stream:
+                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                    for chunk in chunker.decode(raw_stream_bytes):
+                        yield chunk
 
-        for chunk in chunker.flush():
-            yield chunk
-
-        self.close()
+            for chunk in chunker.flush():
+                yield chunk
+        finally:
+            try:
+                # Only finalize the iterator itself when it is a generator.
+                # If `__iter__` returns the stream instance, its `close()` is
+                # owned by the `Response.close()` call below (exactly once).
+                if isinstance(stream, Generator):
+                    stream.close()
+            finally:
+                self.close()
 
     def close(self) -> None:
         """
@@ -981,7 +1006,7 @@ class Response:
 
     async def aiter_bytes(
         self, chunk_size: int | None = None
-    ) -> typing.AsyncIterator[bytes]:
+    ) -> typing.AsyncGenerator[bytes, None]:
         """
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
@@ -994,10 +1019,14 @@ class Response:
             decoder = self._get_content_decoder()
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
-                async for raw_bytes in self.aiter_raw():
-                    decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
-                        yield chunk
+                # `aclosing` propagates closure (including cancellation) down
+                # to `aiter_raw`, so an early `break` or task cancellation
+                # releases the underlying stream instead of leaking it.
+                async with aclosing(self.aiter_raw()) as raw_stream:
+                    async for raw_bytes in raw_stream:
+                        decoded = decoder.decode(raw_bytes)
+                        for chunk in chunker.decode(decoded):
+                            yield chunk
                 decoded = decoder.flush()
                 for chunk in chunker.decode(decoded):
                     yield chunk  # pragma: no cover
@@ -1006,7 +1035,7 @@ class Response:
 
     async def aiter_text(
         self, chunk_size: int | None = None
-    ) -> typing.AsyncIterator[str]:
+    ) -> typing.AsyncGenerator[str, None]:
         """
         A str-iterator over the decoded response content
         that handles both gzip, deflate, etc but also detects the content's
@@ -1015,28 +1044,30 @@ class Response:
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
-            async for byte_content in self.aiter_bytes():
-                text_content = decoder.decode(byte_content)
-                for chunk in chunker.decode(text_content):
-                    yield chunk
+            async with aclosing(self.aiter_bytes()) as byte_stream:
+                async for byte_content in byte_stream:
+                    text_content = decoder.decode(byte_content)
+                    for chunk in chunker.decode(text_content):
+                        yield chunk
             text_content = decoder.flush()
             for chunk in chunker.decode(text_content):
                 yield chunk  # pragma: no cover
             for chunk in chunker.flush():
                 yield chunk
 
-    async def aiter_lines(self) -> typing.AsyncIterator[str]:
+    async def aiter_lines(self) -> typing.AsyncGenerator[str, None]:
         decoder = LineDecoder()
         with request_context(request=self._request):
-            async for text in self.aiter_text():
-                for line in decoder.decode(text):
-                    yield line
+            async with aclosing(self.aiter_text()) as text_stream:
+                async for text in text_stream:
+                    for line in decoder.decode(text):
+                        yield line
             for line in decoder.flush():
                 yield line
 
     async def aiter_raw(
         self, chunk_size: int | None = None
-    ) -> typing.AsyncIterator[bytes]:
+    ) -> typing.AsyncGenerator[bytes, None]:
         """
         A byte-iterator over the raw response content.
         """
@@ -1051,16 +1082,25 @@ class Response:
         self._num_bytes_downloaded = 0
         chunker = ByteChunker(chunk_size=chunk_size)
 
-        with request_context(request=self._request):
-            async for raw_stream_bytes in self.stream:
-                self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
-                    yield chunk
+        # Bind the iterator explicitly so that closing this generator also
+        # finalizes the underlying stream iterator. The response is the single
+        # owner of the stream, and `aclose()` is idempotent.
+        stream = self.stream.__aiter__()
+        try:
+            with request_context(request=self._request):
+                async for raw_stream_bytes in stream:
+                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                    for chunk in chunker.decode(raw_stream_bytes):
+                        yield chunk
 
-        for chunk in chunker.flush():
-            yield chunk
-
-        await self.aclose()
+            for chunk in chunker.flush():
+                yield chunk
+        finally:
+            try:
+                if isinstance(stream, AsyncGenerator):
+                    await stream.aclose()
+            finally:
+                await self.aclose()
 
     async def aclose(self) -> None:
         """

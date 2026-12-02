@@ -150,8 +150,9 @@ class BoundSyncStream(SyncByteStream):
         self._start = start
 
     def __iter__(self) -> typing.Iterator[bytes]:
-        for chunk in self._stream:
-            yield chunk
+        # Delegate directly to the wrapped stream's iterator, rather than
+        # adding a generator wrapper that would need its own closure.
+        return iter(self._stream)
 
     def close(self) -> None:
         elapsed = time.perf_counter() - self._start
@@ -172,9 +173,11 @@ class BoundAsyncStream(AsyncByteStream):
         self._response = response
         self._start = start
 
-    async def __aiter__(self) -> typing.AsyncIterator[bytes]:
-        async for chunk in self._stream:
-            yield chunk
+    def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        # Delegate directly to the wrapped stream's async iterator, rather
+        # than adding an async generator wrapper that would need its own
+        # closure (which is unreliable under early break / cancellation).
+        return self._stream.__aiter__()
 
     async def aclose(self) -> None:
         elapsed = time.perf_counter() - self._start
