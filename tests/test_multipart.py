@@ -467,3 +467,112 @@ class TestHeaderParamHTML5Formatting:
         files = {"upload": (filename, b"<file content>")}
         request = httpx.Request("GET", "https://www.example.com", files=files)
         assert expected in request.read()
+
+
+class TruncatedFile(io.RawIOBase):
+    """
+    A seekable file-like object whose reported size is larger than the data
+    its `read()` calls actually return. This models an upload stream that is
+    truncated after its `Content-Length` has already been determined.
+    """
+
+    name = "upload.txt"
+
+    def __init__(self, reported_size: int, actual_size: int) -> None:
+        self._reported_size = reported_size
+        self._actual_size = actual_size
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        raise OSError("not a real file")
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            self._pos = offset
+        elif whence == io.SEEK_CUR:
+            self._pos += offset
+        else:
+            self._pos = self._reported_size
+        return self._pos
+
+    def readinto(self, buffer: typing.Any) -> int:
+        if self._pos >= self._actual_size:
+            return 0
+        size = min(len(buffer), self._actual_size - self._pos)
+        buffer[:size] = b"x" * size
+        self._pos += size
+        return size
+
+
+def test_multipart_content_length_matches_encoded_bytes() -> None:
+    files = {"file": ("name.txt", io.BytesIO(b"<file content>"), "text/plain")}
+    request = httpx.Request("POST", "https://www.example.com", files=files)
+
+    body = request.read()
+    assert len(body) == int(request.headers["Content-Length"])
+
+
+def test_multipart_truncated_upload_raises_when_read() -> None:
+    upload = TruncatedFile(reported_size=100, actual_size=5)
+    request = httpx.Request(
+        "POST",
+        "https://www.example.com",
+        files={"file": ("upload.txt", upload, "text/plain")},
+    )
+    declared_length = int(request.headers["Content-Length"])
+
+    with pytest.raises(httpx.LocalProtocolError) as exc_info:
+        request.read()
+
+    assert str(declared_length) in str(exc_info.value)
+
+
+@pytest.mark.anyio
+async def test_multipart_truncated_upload_raises_when_aread() -> None:
+    upload = TruncatedFile(reported_size=100, actual_size=5)
+    request = httpx.Request(
+        "POST",
+        "https://www.example.com",
+        files={"file": ("upload.txt", upload, "text/plain")},
+    )
+
+    with pytest.raises(httpx.LocalProtocolError):
+        await request.aread()
+
+
+def test_multipart_truncated_upload_surfaces_through_client() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.LocalProtocolError) as exc_info:
+        client.post(
+            "https://www.example.com",
+            files={"file": ("upload.txt", TruncatedFile(100, 5))},
+        )
+    assert exc_info.value.request is not None
+
+
+def test_multipart_stream_can_be_iterated_more_than_once() -> None:
+    # The same stream is rendered once synchronously and once asynchronously
+    # in some flows; the per-iteration byte count must reset each time.
+    files = {"file": io.BytesIO(b"<file content>")}
+    headers = {"Content-Type": "multipart/form-data; boundary=+++"}
+    request = httpx.Request(
+        "POST", "https://www.example.com", files=files, headers=headers
+    )
+
+    first = b"".join(list(request.stream))
+    second = b"".join(list(request.stream))
+
+    assert first == second
+    assert len(first) == int(request.headers["Content-Length"])

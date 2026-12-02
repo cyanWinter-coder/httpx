@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Fixed
+
+* Raise `DecodingError` when a gzip, deflate, or brotli response stream is
+  truncated, instead of returning the partially decoded content as if it had
+  been read successfully. The error is raised during the read, once the
+  decoder is flushed.
+* Raise `LocalProtocolError` when a streaming multipart upload is truncated,
+  so that the number of encoded bytes no longer silently disagrees with the
+  advertised `Content-Length`.
+
 ## 0.29.0 (26 November, 2026)
 
 * Minimum supported Python version is now 3.10

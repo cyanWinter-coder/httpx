@@ -62,11 +62,14 @@ class DeflateDecoder(ContentDecoder):
 
     def __init__(self) -> None:
         self.first_attempt = True
+        self.seen_data = False
         self.decompressor = zlib.decompressobj()
 
     def decode(self, data: bytes) -> bytes:
         was_first_attempt = self.first_attempt
         self.first_attempt = False
+        if data:
+            self.seen_data = True
         try:
             return self.decompressor.decompress(data)
         except zlib.error as exc:
@@ -77,9 +80,14 @@ class DeflateDecoder(ContentDecoder):
 
     def flush(self) -> bytes:
         try:
-            return self.decompressor.flush()
+            result = self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
+        if self.seen_data and not self.decompressor.eof:
+            # The stream ended before the compressed data was fully consumed,
+            # so any content that has been emitted so far is truncated.
+            raise DecodingError("Received incomplete data while decoding.")
+        return result
 
 
 class GZipDecoder(ContentDecoder):
@@ -91,8 +99,11 @@ class GZipDecoder(ContentDecoder):
 
     def __init__(self) -> None:
         self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        self.seen_data = False
 
     def decode(self, data: bytes) -> bytes:
+        if data:
+            self.seen_data = True
         try:
             return self.decompressor.decompress(data)
         except zlib.error as exc:
@@ -100,9 +111,15 @@ class GZipDecoder(ContentDecoder):
 
     def flush(self) -> bytes:
         try:
-            return self.decompressor.flush()
+            result = self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
+        if self.seen_data and not self.decompressor.eof:
+            # The stream ended before the gzip trailer (CRC and size) was
+            # received. Content emitted so far may look complete, but it is
+            # truncated and cannot be trusted.
+            raise DecodingError("Received incomplete data while decoding.")
+        return result
 
 
 class BrotliDecoder(ContentDecoder):
@@ -153,6 +170,11 @@ class BrotliDecoder(ContentDecoder):
                 # will never actually emit any data. However, it will potentially throw
                 # errors if a truncated or damaged data stream has been used.
                 self.decompressor.finish()  # pragma: no cover
+            elif hasattr(self.decompressor, "is_finished"):
+                # The 'brotli' package does not error until more data is fed in,
+                # so we explicitly check that the stream reached its end marker.
+                if not self.decompressor.is_finished():
+                    raise DecodingError("Received incomplete data while decoding.")
             return b""
         except brotli.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc

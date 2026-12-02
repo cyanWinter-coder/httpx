@@ -48,6 +48,29 @@ def test_zlib():
     assert response.content == body
 
 
+def test_deflate_truncated():
+    body = b"test 123"
+    compressed_body = zlib.compress(body)
+
+    headers = [(b"Content-Encoding", b"deflate")]
+    with pytest.raises(httpx.DecodingError):
+        httpx.Response(
+            200,
+            headers=headers,
+            content=compressed_body[:-3],
+        )
+
+    # A truncated raw (zlib-header-less) deflate stream must be detected too.
+    compressor = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    raw_compressed_body = compressor.compress(body) + compressor.flush()
+    with pytest.raises(httpx.DecodingError):
+        httpx.Response(
+            200,
+            headers=headers,
+            content=raw_compressed_body[:-3],
+        )
+
+
 def test_gzip():
     body = b"test 123"
     compressor = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS | 16)
@@ -62,6 +85,33 @@ def test_gzip():
     assert response.content == body
 
 
+def test_gzip_truncated():
+    body = b"test 123"
+    compressor = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    compressed_body = compressor.compress(body) + compressor.flush()
+
+    headers = [(b"Content-Encoding", b"gzip")]
+    # Stripping the gzip trailer (CRC and size) leaves a stream that emits
+    # the full decoded content without raising until the stream is flushed.
+    with pytest.raises(httpx.DecodingError):
+        httpx.Response(
+            200,
+            headers=headers,
+            content=compressed_body[:-8],
+        )
+
+
+def test_gzip_corrupt_crc():
+    body = b"test 123"
+    compressor = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    compressed_body = compressor.compress(body) + compressor.flush()
+    corrupt_body = compressed_body[:-8] + b"\xff\xff\xff\xff" + compressed_body[-4:]
+
+    headers = [(b"Content-Encoding", b"gzip")]
+    with pytest.raises(httpx.DecodingError):
+        httpx.Response(200, headers=headers, content=corrupt_body)
+
+
 def test_brotli():
     body = b"test 123"
     compressed_body = b"\x8b\x03\x80test 123\x03"
@@ -73,6 +123,21 @@ def test_brotli():
         content=compressed_body,
     )
     assert response.content == body
+
+
+def test_brotli_truncated():
+    import brotli
+
+    body = b"test 123"
+    compressed_body = brotli.compress(body)
+
+    headers = [(b"Content-Encoding", b"br")]
+    with pytest.raises(httpx.DecodingError):
+        httpx.Response(
+            200,
+            headers=headers,
+            content=compressed_body[:-1],
+        )
 
 
 def test_zstd():
@@ -199,6 +264,54 @@ async def test_streaming():
     )
     assert not hasattr(response, "body")
     assert await response.aread() == body
+
+
+@pytest.mark.anyio
+async def test_truncated_stream_raises_while_reading():
+    """
+    A truncated compressed stream must raise while the response is being read,
+    rather than returning the partially decoded content as if it completed.
+    """
+    body = b"test 123" * 100
+    compressor = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    compressed_body = compressor.compress(body) + compressor.flush()
+    truncated_body = compressed_body[:-8]
+
+    async def stream() -> typing.AsyncIterator[bytes]:
+        yield truncated_body[:10]
+        yield truncated_body[10:]
+
+    headers = [(b"Content-Encoding", b"gzip")]
+    response = httpx.Response(200, headers=headers, content=stream())
+
+    emitted = []
+    with pytest.raises(httpx.DecodingError):
+        async for chunk in response.aiter_bytes():
+            emitted.append(chunk)
+
+    # Content may already have been emitted before the truncation surfaced.
+    assert b"".join(emitted) == body
+
+
+def test_truncated_sync_stream_raises_while_reading():
+    body = b"test 123" * 100
+    compressor = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    compressed_body = compressor.compress(body) + compressor.flush()
+    truncated_body = compressed_body[:-8]
+
+    headers = [(b"Content-Encoding", b"gzip")]
+    response = httpx.Response(200, headers=headers, content=iter([truncated_body]))
+
+    emitted = []
+    with pytest.raises(httpx.DecodingError):
+        for chunk in response.iter_bytes():
+            emitted.append(chunk)
+
+    assert b"".join(emitted) == body
+
+    # The raw stream is unaffected and still yields the undecoded bytes.
+    raw_response = httpx.Response(200, headers=headers, content=iter([truncated_body]))
+    assert b"".join(raw_response.iter_raw()) == truncated_body
 
 
 @pytest.mark.parametrize("header_value", (b"deflate", b"gzip", b"br", b"identity"))

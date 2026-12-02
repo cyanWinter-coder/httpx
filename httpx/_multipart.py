@@ -7,6 +7,7 @@ import re
 import typing
 from pathlib import Path
 
+from ._exceptions import LocalProtocolError
 from ._types import (
     AsyncByteStream,
     FileContent,
@@ -241,6 +242,13 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
         )
         self.fields = list(self._iter_fields(data, files))
 
+        # Shared completion state for the encoded stream. The content length
+        # is determined upfront from the file metadata, so once the stream has
+        # been fully rendered we can verify that the number of emitted bytes
+        # matches, rather than silently sending a truncated request body.
+        self.encoding_complete = False
+        self.num_bytes_encoded = 0
+
     def _iter_fields(
         self, data: RequestData, files: RequestFiles
     ) -> typing.Iterator[FileField | DataField]:
@@ -255,12 +263,41 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
         for name, value in file_items:
             yield FileField(name=name, value=value)
 
-    def iter_chunks(self) -> typing.Iterator[bytes]:
+    def _iter_raw_chunks(self) -> typing.Iterator[bytes]:
         for field in self.fields:
             yield b"--%s\r\n" % self.boundary
             yield from field.render()
             yield b"\r\n"
         yield b"--%s--\r\n" % self.boundary
+
+    def iter_chunks(self) -> typing.Iterator[bytes]:
+        # The stream may be iterated more than once (eg. once synchronously
+        # and once asynchronously), with each file being rewound on render.
+        # Reset the per-iteration byte count, while retaining the completion
+        # state once a full render has succeeded.
+        self.num_bytes_encoded = 0
+        for chunk in self._iter_raw_chunks():
+            self.num_bytes_encoded += len(chunk)
+            yield chunk
+        self._verify_complete()
+
+    def _verify_complete(self) -> None:
+        """
+        Mark the encoding as complete, and ensure the number of bytes that
+        were rendered matches the upfront `Content-Length`. A mismatch means
+        the request body was truncated (for instance a file shrank between
+        determining its length and streaming it), and must not be reported
+        as a successful upload.
+        """
+        self.encoding_complete = True
+        content_length = self.get_content_length()
+        if content_length is not None and self.num_bytes_encoded != content_length:
+            self.encoding_complete = False
+            raise LocalProtocolError(
+                "Expected %d bytes in the multipart request body, "
+                "but only %d bytes were encoded. The request stream "
+                "was truncated." % (content_length, self.num_bytes_encoded)
+            )
 
     def get_content_length(self) -> int | None:
         """
