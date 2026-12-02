@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Fixed
+
+* Harden the `ASGITransport` and `WSGITransport` in-process test transports against requests that could wait forever for a response body:
+  * Invalid scope URLs (non-HTTP(S) schemes or URLs without a host) are now validated up front and raise `httpx.UnsupportedProtocol`, instead of building a malformed ASGI/WSGI scope or failing with an opaque `KeyError`.
+  * ASGI application cancellation is propagated to the per-request application invocation. Cancelling a request, closing a response stream early, or closing the client/transport cancels only that call; the transport remains usable for subsequent requests and concurrent calls are isolated.
+  * Response body messages sent in multiple chunks are collected in send order through a bounded, back-pressured channel, preserving chunk boundaries for streaming consumers while `Response.content` still concatenates them.
+  * The normal ASGI request/response/disconnect lifecycle and synchronous WSGI application/generator behaviour (including generator close propagation) remain compatible.
+
 ## 0.29.0 (26 November, 2026)
 
 * Minimum supported Python version is now 3.10

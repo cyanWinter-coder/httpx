@@ -5,6 +5,7 @@ import itertools
 import sys
 import typing
 
+from .._exceptions import UnsupportedProtocol
 from .._models import Request, Response
 from .._types import SyncByteStream
 from .base import BaseTransport
@@ -17,6 +18,32 @@ _T = typing.TypeVar("_T")
 
 
 __all__ = ["WSGITransport"]
+
+
+def _validate_environ_url(request: Request) -> None:
+    """
+    Validate the URL-derived WSGI environ fields before invoking the app.
+
+    The WSGI transport only supports HTTP/HTTPS URLs with a host; anything
+    else previously failed with an opaque `KeyError` while looking up the
+    default port. Raising `UnsupportedProtocol` gives callers a clear,
+    httpx-level error and keeps the application from receiving a malformed
+    environment.
+    """
+    url = request.url
+
+    if url.scheme not in ("http", "https"):
+        raise UnsupportedProtocol(
+            "WSGITransport can only handle 'http' and 'https' URLs, "
+            f"got scheme {url.scheme!r} in {url!r}.",
+            request=request,
+        )
+
+    if not url.host:
+        raise UnsupportedProtocol(
+            f"WSGITransport requires an absolute URL including a host, got {url!r}.",
+            request=request,
+        )
 
 
 def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]:
@@ -89,6 +116,8 @@ class WSGITransport(BaseTransport):
         self.wsgi_errors = wsgi_errors
 
     def handle_request(self, request: Request) -> Response:
+        _validate_environ_url(request)
+
         request.read()
         wsgi_input = io.BytesIO(request.content)
 
