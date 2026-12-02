@@ -133,6 +133,12 @@ class ResponseStream(SyncByteStream):
 
 
 class HTTPTransport(BaseTransport):
+    # The underlying httpcore connection pool is reusable across requests
+    # and supports re-sending byte-backed request bodies; closing the pool
+    # tears down connections and aborts requests that are in flight or queued.
+    replayable = True
+    cancellable = True
+
     def __init__(
         self,
         verify: ssl.SSLContext | str | bool = True,
@@ -148,6 +154,8 @@ class HTTPTransport(BaseTransport):
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
         import httpcore
+
+        self._closed = False
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
@@ -224,8 +232,7 @@ class HTTPTransport(BaseTransport):
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
-        with map_httpcore_exceptions():
-            self._pool.__exit__(exc_type, exc_value, traceback)
+        self.close()
 
     def handle_request(
         self,
@@ -259,7 +266,13 @@ class HTTPTransport(BaseTransport):
         )
 
     def close(self) -> None:
-        self._pool.close()
+        # Idempotent: repeated calls (e.g. explicit `Client.close()` followed
+        # by a context-manager `__exit__`) must not close the pool twice.
+        if self._closed:
+            return
+        self._closed = True
+        with map_httpcore_exceptions():
+            self._pool.close()
 
 
 class AsyncResponseStream(AsyncByteStream):
@@ -277,6 +290,12 @@ class AsyncResponseStream(AsyncByteStream):
 
 
 class AsyncHTTPTransport(AsyncBaseTransport):
+    # The underlying httpcore connection pool is reusable across requests
+    # and supports re-sending byte-backed request bodies; closing the pool
+    # tears down connections and aborts requests that are in flight or queued.
+    replayable = True
+    cancellable = True
+
     def __init__(
         self,
         verify: ssl.SSLContext | str | bool = True,
@@ -292,6 +311,8 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
         import httpcore
+
+        self._closed = False
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
@@ -368,8 +389,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
-        with map_httpcore_exceptions():
-            await self._pool.__aexit__(exc_type, exc_value, traceback)
+        await self.aclose()
 
     async def handle_async_request(
         self,
@@ -403,4 +423,11 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         )
 
     async def aclose(self) -> None:
-        await self._pool.aclose()
+        # Idempotent: repeated calls (e.g. explicit `AsyncClient.aclose()`
+        # followed by an async context-manager `__aexit__`) must not close
+        # the pool twice.
+        if self._closed:
+            return
+        self._closed = True
+        with map_httpcore_exceptions():
+            await self._pool.aclose()

@@ -74,6 +74,11 @@ class WSGITransport(BaseTransport):
     ```
     """
 
+    # The WSGI application is allowed to raise its own exceptions, which are
+    # propagated as-is when `raise_app_exceptions=True` (the default). The
+    # client must therefore not normalize them into `httpx.TransportError`.
+    _normalize_transport_exceptions = False
+
     def __init__(
         self,
         app: WSGIApplication,

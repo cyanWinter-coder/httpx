@@ -90,6 +90,7 @@ __all__ = [
     "Timeout",
     "TimeoutException",
     "TooManyRedirects",
+    "TransportCapabilities",
     "TransportError",
     "UnsupportedProtocol",
     "URL",

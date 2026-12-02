@@ -13,6 +13,14 @@ __all__ = ["MockTransport"]
 
 
 class MockTransport(AsyncBaseTransport, BaseTransport):
+    # The mock reads the full request body (`request.read()` /
+    # `request.aread()`), buffering it and replacing a consumed streaming
+    # body with a replayable `ByteStream`, so the same request can be sent
+    # again. In-flight async requests are cancelled when the owning client
+    # is closed.
+    replayable = True
+    cancellable = True
+
     def __init__(self, handler: SyncHandler | AsyncHandler) -> None:
         self.handler = handler
 

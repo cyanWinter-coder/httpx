@@ -9,6 +9,8 @@ import warnings
 from contextlib import asynccontextmanager, contextmanager
 from types import TracebackType
 
+import anyio
+
 from .__version__ import __version__
 from ._auth import Auth, BasicAuth, FunctionAuth
 from ._config import (
@@ -21,6 +23,7 @@ from ._config import (
 )
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
+    CloseError,
     InvalidURL,
     RemoteProtocolError,
     TooManyRedirects,
@@ -28,7 +31,11 @@ from ._exceptions import (
 )
 from ._models import Cookies, Headers, Request, Response
 from ._status_codes import codes
-from ._transports.base import AsyncBaseTransport, BaseTransport
+from ._transports.base import (
+    AsyncBaseTransport,
+    BaseTransport,
+    map_transport_exceptions,
+)
 from ._transports.default import AsyncHTTPTransport, HTTPTransport
 from ._types import (
     AsyncByteStream,
@@ -1011,7 +1018,16 @@ class Client(BaseClient):
             )
 
         with request_context(request=request):
-            response = transport.handle_request(request)
+            if getattr(transport, "_normalize_transport_exceptions", True):
+                # Custom and mock transports may raise arbitrary exceptions.
+                # Normalize them to `httpx.TransportError` at the boundary,
+                # while leaving already-mapped httpx errors untouched.
+                with map_transport_exceptions():
+                    response = transport.handle_request(request)
+            else:
+                # In-process app transports (ASGI/WSGI) propagate application
+                # exceptions on purpose.
+                response = transport.handle_request(request)
 
         assert isinstance(response.stream, SyncByteStream)
 
@@ -1429,6 +1445,10 @@ class AsyncClient(BaseClient):
             )
         self._mounts = dict(sorted(self._mounts.items()))
 
+        # Cancel scopes for requests currently in flight through this client.
+        # Used by `aclose()` / `__aexit__()` to abort waiting requests.
+        self._active_cancel_scopes: set[anyio.CancelScope] = set()
+
     def _init_transport(
         self,
         verify: ssl.SSLContext | str | bool = True,
@@ -1727,7 +1747,34 @@ class AsyncClient(BaseClient):
             )
 
         with request_context(request=request):
-            response = await transport.handle_async_request(request)
+            # Track the cancel scope of every in-flight request so that
+            # `aclose()` / `__aexit__()` can abort requests still waiting on
+            # a transport instead of leaving them hung.
+            with anyio.CancelScope() as cancel_scope:
+                self._active_cancel_scopes.add(cancel_scope)
+                try:
+                    if getattr(transport, "_normalize_transport_exceptions", True):
+                        # Custom and mock transports may raise arbitrary
+                        # exceptions. Normalize them to `httpx.TransportError`
+                        # at the boundary, while leaving already-mapped httpx
+                        # errors and app-transport exceptions untouched.
+                        with map_transport_exceptions():
+                            response = await transport.handle_async_request(request)
+                    else:
+                        # In-process app transports (ASGI/WSGI) propagate
+                        # application exceptions on purpose.
+                        response = await transport.handle_async_request(request)
+                except anyio.get_cancelled_exc_class() as exc:
+                    if cancel_scope.cancel_called:
+                        # Closing the client/transport cancelled this request
+                        # while it was still waiting. Report it as a transport
+                        # error rather than letting the caller's task hang.
+                        raise CloseError(
+                            "Cannot send a request, as the client has been closed."
+                        ) from exc
+                    raise
+                finally:
+                    self._active_cancel_scopes.discard(cancel_scope)
 
         assert isinstance(response.stream, AsyncByteStream)
         response.request = request
@@ -1982,10 +2029,23 @@ class AsyncClient(BaseClient):
         if self._state != ClientState.CLOSED:
             self._state = ClientState.CLOSED
 
+            self._cancel_active_requests()
             await self._transport.aclose()
             for proxy in self._mounts.values():
                 if proxy is not None:
                     await proxy.aclose()
+
+    def _cancel_active_requests(self) -> None:
+        """
+        Cancel the cancel scopes of requests currently in flight.
+
+        Closing a client must abort requests that are still waiting on a
+        transport (for example queued for a connection or blocked in a custom
+        transport), rather than leaving their tasks hanging. The request
+        tasks themselves surface the cancellation as an `httpx.CloseError`.
+        """
+        for cancel_scope in list(self._active_cancel_scopes):
+            cancel_scope.cancel()
 
     async def __aenter__(self: U) -> U:
         if self._state != ClientState.UNOPENED:
@@ -2013,6 +2073,7 @@ class AsyncClient(BaseClient):
     ) -> None:
         self._state = ClientState.CLOSED
 
+        self._cancel_active_requests()
         await self._transport.__aexit__(exc_type, exc_value, traceback)
         for proxy in self._mounts.values():
             if proxy is not None:

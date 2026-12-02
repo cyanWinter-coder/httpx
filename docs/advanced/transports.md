@@ -243,6 +243,48 @@ transport = ProxyRoundRobin(proxies=proxies)
 client = httpx.Client(transport=transport)
 ```
 
+### Capabilities, errors, and closing
+
+Transports can explicitly declare the capabilities they support via the
+`replayable` and `cancellable` class attributes, or via the read-only
+`capabilities` property, which returns an `httpx.TransportCapabilities`
+value object:
+
+```python
+class RetryableTransport(httpx.BaseTransport):
+    # The transport buffers the request body (or otherwise makes it
+    # re-readable), so the same `Request` can be sent again.
+    replayable = True
+
+    # Closing the transport aborts requests that are still in flight.
+    cancellable = True
+
+    def handle_request(self, request):
+        ...
+```
+
+The default for both flags is `False`, which is the safe assumption for a
+third-party transport. The built-in `HTTPTransport` and `AsyncHTTPTransport`
+(including proxy transports) and `MockTransport` declare both capabilities.
+`MockTransport` reads and buffers the request body, so a streaming body that
+has already been consumed is replaced by a replayable byte stream.
+
+Any exception raised by a custom or mock transport while handling a request
+is normalized to `httpx.TransportError` at the client boundary, with the
+original exception preserved as `__cause__` and the request attached.
+Exceptions that are already part of the `httpx` hierarchy (such as
+`httpx.ConnectError`, or `httpx.StreamConsumed` for a body that cannot be
+replayed) are propagated unchanged. The `ASGITransport` and `WSGITransport`
+continue to propagate application exceptions as-is when
+`raise_app_exceptions=True`.
+
+Transport `close()` / `aclose()` implementations should be idempotent, so
+that closing a client and exiting its context manager (or calling close more
+than once) never releases resources twice. The built-in transports guard
+against repeated close calls. For asynchronous clients, closing the client
+also cancels requests that are still waiting on a transport; such requests
+surface as `httpx.CloseError`.
+
 ## Mock transports
 
 During testing it can often be useful to be able to mock out a transport,

@@ -8,6 +8,7 @@ __all__ = [
     "ASGITransport",
     "AsyncBaseTransport",
     "BaseTransport",
+    "TransportCapabilities",
     "AsyncHTTPTransport",
     "HTTPTransport",
     "MockTransport",
